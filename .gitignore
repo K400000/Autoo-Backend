@@ -1,0 +1,8 @@
+read_docs/
+node_modules/
+.env*
+!.env.example
+
+npm-debug.log*
+coverage/
+dist/
