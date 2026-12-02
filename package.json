@@ -1,4 +1,9 @@
 {
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js"
+  },
+  "type": "module",
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",
     "@turf/turf": "^7.4.0",
