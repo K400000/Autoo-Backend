@@ -1,7 +1,7 @@
 import cache from '../../config/cache.js';
 import {
   fetchOpenMeteoWeather,
-} from '../../integrations/openMeteo.client.js';
+} from '../../integrations/Openmeteo.client.js';
 import {
   fetchGistdaFloodRecurrence,
 } from '../../integrations/gistda.client.js';

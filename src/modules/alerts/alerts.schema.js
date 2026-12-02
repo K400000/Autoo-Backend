@@ -10,6 +10,7 @@ const hazardTypeCode = z.enum([
 ]);
 
 export const reportAlertSchema = z.object({
+  alertId: z.uuid().optional(),
   hazardTypeCode,
   title: z.string().trim().min(1).max(160).optional(),
   description: z.string().trim().max(2000).optional(),

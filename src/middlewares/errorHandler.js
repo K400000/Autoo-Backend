@@ -9,6 +9,7 @@ export function errorHandler(error, req, res, next) {
     : isMulterError
       ? error.code === 'LIMIT_FILE_SIZE' ? 413 : 400
       : 500;
+  const isAppError = error.name === 'AppError';
   console.error('API request failed', {
     name: error.name,
     code: error.code,
@@ -16,16 +17,16 @@ export function errorHandler(error, req, res, next) {
     method: req.method,
     path: req.path,
   });
-  const message = status >= 500
-    ? 'Internal server error'
+  const message = isAppError
+    ? error.message
     : isMulterError
       ? 'Uploaded file is invalid'
-      : error.message;
-  const code = status >= 500
-    ? 'INTERNAL_ERROR'
+      : 'Internal server error';
+  const code = isAppError
+    ? error.code
     : isMulterError
       ? error.code || 'UPLOAD_INVALID'
-      : error.code || 'REQUEST_ERROR';
+      : 'INTERNAL_ERROR';
 
   return res.status(status).json({
     error: {

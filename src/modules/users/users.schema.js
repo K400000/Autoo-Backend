@@ -15,6 +15,7 @@ export const updateProfileSchema = z.object({
 export const changePasswordSchema = z.object({
   currentPassword: z.string().min(1).max(128),
   newPassword: z.string().min(8).max(128),
+  currentRefreshToken: z.string().min(32).max(256),
 }).strict();
 
 export const changePinSchema = z.object({
@@ -25,4 +26,8 @@ export const changePinSchema = z.object({
 export const feedbackSchema = z.object({
   subject: z.string().trim().min(1).max(160),
   message: z.string().trim().min(1).max(5000),
+}).strict();
+
+export const deleteAccountSchema = z.object({
+  password: z.string().min(1).max(128),
 }).strict();

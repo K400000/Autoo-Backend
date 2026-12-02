@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { withTransaction } from '../../config/db.js';
+import pool, { withTransaction } from '../../config/db.js';
 import {
   createPrivateFileUrl,
   removePrivateFiles,
   uploadPrivateFile,
 } from '../../integrations/storage.client.js';
 import { verifyAgainstSatellite } from '../../services/satelliteVerification.service.js';
+import { AppError } from '../../utils/AppError.js';
 import { calculateConfidenceScore } from '../../utils/confidence.js';
 import { validateThailandCoordinates } from '../../utils/geo.js';
 import {
@@ -13,8 +14,6 @@ import {
   combineSeverity,
   severityFromVolunteerLevel,
 } from '../../utils/severity.js';
-import { AppError } from '../../utils/AppError.js';
-import pool from '../../config/db.js';
 
 const evidenceBucket =
   process.env.SUPABASE_EVIDENCE_BUCKET ||
@@ -166,7 +165,6 @@ async function saveReport(input, coordinates, paths, satellite) {
       coordinates.latitude,
       coordinates.longitude
     );
-
     if (!alertId) {
       const provinceId = await findNearestProvince(
         client,
@@ -216,7 +214,6 @@ async function saveReport(input, coordinates, paths, satellite) {
       ]
     );
     const report = reportResult.rows[0];
-
     for (const [index, path] of paths.entries()) {
       await client.query(
         `INSERT INTO alert_report_images (report_id, path, position)
@@ -233,7 +230,6 @@ async function saveReport(input, coordinates, paths, satellite) {
       volunteerCount: metrics.volunteer_count,
       isSatelliteVerified,
     });
-
     const volunteerSeverity = severityFromVolunteerLevel(
       metrics.max_severity_level
     );
@@ -272,7 +268,6 @@ async function saveReport(input, coordinates, paths, satellite) {
         confidence.status,
       ]
     );
-
     return {
       alert: alertResult.rows[0],
       report,
@@ -281,7 +276,7 @@ async function saveReport(input, coordinates, paths, satellite) {
   });
 }
 
-export async function submitVolunteerReport(input) {
+async function submitVolunteerReport(input) {
   if (!Number.isInteger(input.severityLevel) || input.severityLevel < 1 || input.severityLevel > 10) {
     throw new AppError(400, 'SEVERITY_INVALID', 'Severity must be an integer from 1 to 10');
   }
@@ -307,7 +302,6 @@ export async function submitVolunteerReport(input) {
       lng: coordinates.longitude,
     })
     : { isSatelliteVerified: false, satelliteScore: 0, observation: null };
-
   const paths = await uploadEvidence(input.volunteerId, files);
   try {
     return await saveReport(input, coordinates, paths, satellite);
@@ -322,52 +316,16 @@ export async function submitVolunteerReport(input) {
   }
 }
 
-export async function getVerifiedAlertEvidenceUrls(alertId) {
-  const result = await pool.query(
-    `SELECT image.path
-     FROM disaster_alerts AS alert
-     JOIN alert_reports AS report ON report.alert_id = alert.id
-     JOIN alert_report_images AS image ON image.report_id = report.id
-     WHERE alert.id = $1
-       AND alert.status = 'VERIFIED'
-       AND alert.expires_at > NOW()
-     ORDER BY report.created_at ASC, image.position ASC`,
-    [alertId]
-  );
-  if (result.rowCount === 0) {
-    const alertResult = await pool.query(
-      `SELECT 1 FROM disaster_alerts
-       WHERE id = $1 AND status = 'VERIFIED' AND expires_at > NOW()`,
-      [alertId]
-    );
-    if (!alertResult.rows[0]) {
-      throw new AppError(404, 'ALERT_NOT_FOUND', 'Verified alert was not found');
-    }
-  }
-
-  return Promise.all(
-    result.rows.map(({ path }) =>
-      createPrivateFileUrl({ bucket: evidenceBucket, path, expiresIn: 300 })
-    )
-  );
-}
-
-export async function listVerifiedAlerts({
-  hazardTypeCode,
-  province,
-  lat,
-  lng,
-  radiusMeters,
-  limit = 50,
-  offset = 0,
-} = {}) {
-  if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
-    throw new AppError(400, 'LIMIT_INVALID', 'Limit must be an integer from 1 to 100');
-  }
-  if (!Number.isInteger(offset) || offset < 0) {
-    throw new AppError(400, 'OFFSET_INVALID', 'Offset must be a non-negative integer');
-  }
-
+export async function listAlerts(req, res) {
+  const {
+    hazardTypeCode,
+    province,
+    lat,
+    lng,
+    radiusMeters,
+    limit = 50,
+    offset = 0,
+  } = req.validated.query;
   const conditions = [
     "alert.status = 'VERIFIED'",
     'alert.expires_at > NOW()',
@@ -424,13 +382,13 @@ export async function listVerifiedAlerts({
     values
   );
   const total = result.rows[0]?.total_count || 0;
-  return {
+  res.json({
     items: result.rows.map(({ total_count, ...alert }) => alert),
     pagination: { limit, offset, total },
-  };
+  });
 }
 
-export async function getVerifiedAlertDetail(alertId) {
+export async function getAlert(req, res) {
   const result = await pool.query(
     `SELECT alert.id, hazard.code AS hazard_type, province.name_th AS province,
             alert.title, alert.severity, alert.confidence_score,
@@ -443,10 +401,51 @@ export async function getVerifiedAlertDetail(alertId) {
      WHERE alert.id = $1
        AND alert.status = 'VERIFIED'
        AND alert.expires_at > NOW()`,
-    [alertId]
+    [req.validated.params.alertId]
   );
   if (!result.rows[0]) {
     throw new AppError(404, 'ALERT_NOT_FOUND', 'Verified alert was not found');
   }
-  return result.rows[0];
+  res.json({ alert: result.rows[0] });
+}
+
+export async function getAlertEvidence(req, res) {
+  const alertId = req.validated.params.alertId;
+  const result = await pool.query(
+    `SELECT image.path
+     FROM disaster_alerts AS alert
+     JOIN alert_reports AS report ON report.alert_id = alert.id
+     JOIN alert_report_images AS image ON image.report_id = report.id
+     WHERE alert.id = $1
+       AND alert.status = 'VERIFIED'
+       AND alert.expires_at > NOW()
+     ORDER BY report.created_at ASC, image.position ASC`,
+    [alertId]
+  );
+  if (result.rowCount === 0) {
+    const alertResult = await pool.query(
+      `SELECT 1 FROM disaster_alerts
+       WHERE id = $1 AND status = 'VERIFIED' AND expires_at > NOW()`,
+      [alertId]
+    );
+    if (!alertResult.rows[0]) {
+      throw new AppError(404, 'ALERT_NOT_FOUND', 'Verified alert was not found');
+    }
+  }
+
+  const urls = await Promise.all(
+    result.rows.map(({ path }) =>
+      createPrivateFileUrl({ bucket: evidenceBucket, path, expiresIn: 300 })
+    )
+  );
+  res.json({ urls });
+}
+
+export async function createReport(req, res) {
+  const report = await submitVolunteerReport({
+    ...req.validated.body,
+    volunteerId: req.user.id,
+    files: req.files || [],
+  });
+  res.status(201).json(report);
 }

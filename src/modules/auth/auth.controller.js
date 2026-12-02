@@ -56,7 +56,8 @@ async function createSession(client, user, familyId = randomUUID(), absoluteExpi
   };
 }
 
-export async function registerUser(input) {
+export async function register(req, res) {
+  const input = req.validated.body;
   if (!/^\d{4,6}$/.test(input.pin)) {
     throw new AppError(400, 'PIN_INVALID', 'PIN must contain 4 to 6 digits');
   }
@@ -64,7 +65,7 @@ export async function registerUser(input) {
   const pinHash = await bcrypt.hash(input.pin, 12);
 
   try {
-    return await withTransaction(async (client) => {
+    const user = await withTransaction(async (client) => {
       const result = await client.query(
         `INSERT INTO users
            (full_name, nickname, username, email, phone_num, birthdate,
@@ -85,6 +86,7 @@ export async function registerUser(input) {
       );
       return toSafeUser(result.rows[0]);
     });
+    res.status(201).json({ user });
   } catch (error) {
     if (error.code === '23505') {
       throw new AppError(409, 'ACCOUNT_EXISTS', 'An account already uses this email, username, or phone');
@@ -93,7 +95,8 @@ export async function registerUser(input) {
   }
 }
 
-export async function loginUser(email, password) {
+export async function login(req, res) {
+  const { email, password } = req.validated.body;
   const outcome = await withTransaction(async (client) => {
     const result = await client.query(
       `SELECT id, full_name, nickname, username, email, phone_num, birthdate,
@@ -109,7 +112,6 @@ export async function loginUser(email, password) {
       await verifyPassword(password, await dummyHashPromise);
       return { failure: 'INVALID_CREDENTIALS' };
     }
-
     if (user.locked_until && new Date(user.locked_until) > new Date()) {
       return { failure: 'ACCOUNT_LOCKED' };
     }
@@ -152,11 +154,11 @@ export async function loginUser(email, password) {
   if (outcome.failure) {
     throw new AppError(401, 'INVALID_CREDENTIALS', 'Email or password is incorrect');
   }
-  return outcome;
+  res.json(outcome);
 }
 
-export async function rotateRefreshToken(rawToken) {
-  const tokenHash = hashToken(rawToken);
+export async function refresh(req, res) {
+  const tokenHash = hashToken(req.validated.body.refreshToken);
   const outcome = await withTransaction(async (client) => {
     const tokenResult = await client.query(
       `SELECT id, user_id, family_id, expires_at, absolute_expires_at, revoked_at
@@ -224,24 +226,30 @@ export async function rotateRefreshToken(rawToken) {
     throw new AppError(401, 'REFRESH_INVALID', 'Refresh token is invalid or expired');
   }
   delete outcome.refreshTokenId;
-  return outcome;
+  res.json(outcome);
 }
 
-export async function revokeRefreshToken(rawToken) {
-  const result = await pool.query(
+export async function logout(req, res) {
+  await pool.query(
     `UPDATE refresh_tokens
      SET revoked_at = COALESCE(revoked_at, NOW())
      WHERE token_hash = $1`,
-    [hashToken(rawToken)]
+    [hashToken(req.validated.body.refreshToken)]
   );
-  return result.rowCount > 0;
+  res.status(204).end();
 }
 
-export async function requestPasswordReset(identifier, deliverCode) {
+export async function sendPasswordResetCode(req, res) {
+  const deliverCode = req.app.locals.deliverPasswordResetCode;
   if (typeof deliverCode !== 'function') {
-    throw new TypeError('A password reset delivery function is required');
+    throw new AppError(
+      503,
+      'RESET_DELIVERY_UNAVAILABLE',
+      'Password reset delivery is not configured'
+    );
   }
 
+  const { identifier } = req.validated.body;
   const userResult = await pool.query(
     `SELECT id, email, phone_num FROM users
      WHERE (LOWER(email) = LOWER($1) OR phone_num = $1)
@@ -249,7 +257,10 @@ export async function requestPasswordReset(identifier, deliverCode) {
     [identifier]
   );
   const user = userResult.rows[0];
-  if (!user) return { accepted: true };
+  if (!user) {
+    res.status(202).json({ accepted: true });
+    return;
+  }
 
   const code = String(randomInt(100000, 1000000));
   const codeHash = hashToken(code);
@@ -259,7 +270,6 @@ export async function requestPasswordReset(identifier, deliverCode) {
      RETURNING id`,
     [user.id, codeHash]
   );
-
   try {
     await deliverCode({ email: user.email, phone: user.phone_num, code });
   } catch (error) {
@@ -269,11 +279,11 @@ export async function requestPasswordReset(identifier, deliverCode) {
     );
     throw error;
   }
-
-  return { accepted: true };
+  res.status(202).json({ accepted: true });
 }
 
-export async function resetPassword({ identifier, code, newPassword }) {
+export async function completePasswordReset(req, res) {
+  const { identifier, code, newPassword } = req.validated.body;
   const newPasswordHash = await hashPassword(newPassword);
   const codeHash = hashToken(code);
   const outcome = await withTransaction(async (client) => {
@@ -336,10 +346,12 @@ export async function resetPassword({ identifier, code, newPassword }) {
   if (!outcome) {
     throw new AppError(400, 'RESET_INVALID', 'Reset code is invalid or expired');
   }
-  return { reset: true };
+  res.json({ reset: true });
 }
 
-export async function verifyPin(userId, pin, scope = 'sos:create') {
+export async function verifyUserPin(req, res) {
+  const userId = req.user.id;
+  const { pin } = req.validated.body;
   const outcome = await withTransaction(async (client) => {
     const result = await client.query(
       `SELECT pin_hash, pin_failed_attempts, pin_locked_until
@@ -396,5 +408,5 @@ export async function verifyPin(userId, pin, scope = 'sos:create') {
   if (outcome.failure) {
     throw new AppError(401, 'PIN_INVALID', 'PIN is incorrect');
   }
-  return { stepUpToken: createStepUpToken(userId, scope) };
+  res.json({ stepUpToken: createStepUpToken(userId, 'sos:create') });
 }

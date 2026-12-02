@@ -74,18 +74,38 @@ of allowed browser origins.
 
 ## Backend core and student API work
 
-The backend core now has database access, Supabase Storage, authentication and
-authorization middleware, validation/upload/rate-limit middleware, and
-services for auth, profiles, volunteer reports, SOS, admin review, weather,
-and satellite verification. `src/app.js` intentionally contains only the
-health check and 404 response: API routes and controllers are still for
-students to create.
+Controllers and Express routes are organized together under `src/modules/`
+and mounted from `src/app.js`. Routes define API paths and middleware;
+controllers handle HTTP requests and SQL. Services are kept for non-HTTP work
+such as weather lookups and satellite verification, while reusable calculations
+live in `src/utils/`.
+
+### API routes
+
+All routes below are prefixed with `/api`.
+
+| Area | Routes | Access |
+| :--- | :--- | :--- |
+| Auth | `POST /auth/register`, `/login`, `/refresh`, `/logout`, `/password-reset/request`, `/password-reset/complete`, `/verify-pin` | Public, except PIN verification requires login |
+| Users | `GET/PATCH /users/me`, `PATCH /users/me/password`, `/users/me/pin`, `POST /users/me/volunteer-applications`, `GET /users/me/volunteer-application`, `POST /users/me/feedback`, `DELETE /users/me` | Logged-in user; volunteer application is for `USER` |
+| Alerts | `GET /alerts`, `GET /alerts/:alertId`, `GET /alerts/:alertId/evidence`, `POST /alerts/reports` | Reads are public; reporting requires `VOLUNTEER` |
+| SOS | `POST /sos`, `GET /sos/mine`, `PATCH /sos/:requestId/cancel` | Logged-in user; create also requires PIN step-up |
+| Rescue | `GET /sos`, `GET /sos/:requestId`, `PATCH /sos/:requestId/accept`, `/sos/:requestId/resolve` | `RESCUE` |
+| Admin | `/admin/volunteer-applications`, `/admin/alerts/:alertId`, `/admin/users/:userId/role`, `/admin/feedback` | `ADMIN` |
+| Satellite data | `GET /satellite/observations` | `ADMIN` |
+| Weather | `GET /weather/forecast`, `/weather/flood-recurrence` | Public |
+| Reference data | `GET /health`, `/hazard-types`, `/provinces` | Public |
+
+Controllers read validated input from `req.validated` and authenticated
+identity from `req.user`. Do not trust user IDs or roles from request bodies.
 
 When adding upload routes, use the matching Multer middleware **and**
 `validateUploadedFileSignatures`. When adding auth routes, take the user ID
 and role from `req.user` after `authenticate`; do not trust IDs or roles from
 the request body. Password-reset delivery is not wired to an email/SMS
-provider: the auth service needs a `deliverCode` function from that provider.
+provider: the password-reset handler needs a delivery function from that provider.
+Until `app.locals.deliverPasswordResetCode` is configured by a real provider,
+the password-reset request route responds with `503`.
 
 The current tests cover geospatial, confidence, and severity calculations;
 they do not replace testing against a Supabase staging database and configured
@@ -104,22 +124,22 @@ is 30 days; override these with `GISTDA_PAGE_LIMIT`,
 `GISTDA_VIIRS_IMPORT_HOURS`, and `SATELLITE_RETENTION_DAYS` if needed.
 
 NASA FIRMS and GISTDA require their API keys in `.env`. A sync failure is logged
-without preventing the API server from starting. Open-Meteo is not a cron job;
-call its client from a weather GET endpoint when you create that API. Keep
+without preventing the API server from starting. Open-Meteo is called by the
+weather GET endpoints through the weather service, which caches results. Keep
 database writes for satellite observations inside the sync jobs, not a public
 POST endpoint.
 
-For the next API step, import `listSatelliteObservations` from
-`src/repositories/satelliteObservation.repository.js` in a GET route. It supports
-filtering by source and hazard type, with `limit` and `offset` for pagination.
-Volunteer POST endpoints should write to the alert/report tables after adding
-the project's authentication and input validation.
+The `GET /satellite/observations` controller queries the database directly and
+supports filtering by source and hazard type, with `limit` and `offset` for
+pagination. The repository is used by background sync and satellite
+verification. Volunteer reporting is handled by the alerts controller with
+authentication, file-signature checks, and input validation.
 
 These are in-process cron jobs, so run one backend instance for now. If the
 backend is scaled to multiple instances, move the jobs to a single worker or add
 a distributed lock to avoid duplicate external API requests.
 
-Satellite cross-check calculations are available to call from an alert service:
+Satellite cross-check calculations are part of the alert reporting flow:
 wildfire matches NASA FIRMS or GISTDA VIIRS points within 1,000 m and the last
 24 hours; flood matches GISTDA Polygon/MultiPolygon features within 500 m and
 the last 3 days by default (`FLOOD_WINDOW_DAYS` can be set up to 7). Matching
