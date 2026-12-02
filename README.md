@@ -16,11 +16,11 @@ Satellite hotspot feeds often suffer from orbital latency, while unverified crow
 ## Tech Stack
 
 * **Runtime & Framework:** Node.js, Express.js
-* **Database & Spatial Engine:** PostgreSQL + PostGIS (`GEOGRAPHY(Point, 4326)`, `GIST` Indexes)
+* **Database & Spatial Engine:** Supabase PostgreSQL + PostGIS (`GEOGRAPHY(Point, 4326)`, `GIST` Indexes)
 * **External APIs:** NASA FIRMS API, Open-Meteo API, GISTDA API *(Modular Extension)*
 * **Validation & Security:** Zod, JSON Web Token (JWT RBAC), bcrypt, Helmet, CORS, Express Rate Limit
 * **Caching & Scheduling:** `node-cache`, `node-cron`, `csv-parse`, `@turf/turf`
-* **Documentation & DevOps:** Swagger UI (OpenAPI 3.0), Docker, Supabase, Railway
+* **Documentation & DevOps:** Swagger UI (OpenAPI 3.0), Supabase, Railway
 
 ---
 
@@ -39,5 +39,6 @@ Satellite hotspot feeds often suffer from orbital latency, while unverified crow
 
 ### Prerequisites
 * Node.js
-* Docker & Docker Compose (for local PostgreSQL + PostGIS)
+* A Supabase project with PostgreSQL + PostGIS configured
+* The Supabase database password (API keys are not database passwords)
 * NASA FIRMS MAP_KEY
