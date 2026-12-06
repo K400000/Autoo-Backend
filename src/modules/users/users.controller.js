@@ -1,13 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import bcrypt from 'bcrypt';
-import pool, { withTransaction } from '../../config/db.js';
 import {
   removePrivateFiles,
   uploadPrivateFile,
 } from '../../integrations/storage.client.js';
 import { AppError } from '../../utils/AppError.js';
-import { hashPassword, verifyPassword } from '../../utils/password.js';
+import { hashPassword } from '../../utils/password.js';
 import { hashToken } from '../../utils/tokens.js';
+import {
+  changeUserPassword,
+  changeUserPin,
+  findLatestVolunteerApplication,
+  findUserProfileById,
+  insertFeedback,
+  insertVolunteerApplication,
+  softDeleteUserAccount,
+  updateUserProfileById,
+} from './users.repository.js';
 
 const documentBucket =
   process.env.SUPABASE_DOCUMENT_BUCKET ||
@@ -30,17 +39,11 @@ const applicationDocuments = [
 ];
 
 export async function getProfile(req, res) {
-  const result = await pool.query(
-    `SELECT id, full_name, nickname, username, email, phone_num, birthdate,
-            role, (pin_hash IS NOT NULL) AS has_pin, created_at
-     FROM users
-     WHERE id = $1 AND deleted_at IS NULL`,
-    [req.user.id]
-  );
-  if (!result.rows[0]) {
+  const profile = await findUserProfileById(req.user.id);
+  if (!profile) {
     throw new AppError(404, 'USER_NOT_FOUND', 'User was not found');
   }
-  res.json({ profile: result.rows[0] });
+  res.json({ profile });
 }
 
 export async function updateProfile(req, res) {
@@ -58,25 +61,11 @@ export async function updateProfile(req, res) {
     return `${field} = $${values.length}`;
   });
 
-  try {
-    const result = await pool.query(
-      `UPDATE users
-       SET ${assignments.join(', ')}
-       WHERE id = $1 AND deleted_at IS NULL
-       RETURNING id, full_name, nickname, username, email, phone_num,
-                 birthdate, role`,
-      values
-    );
-    if (!result.rows[0]) {
-      throw new AppError(404, 'USER_NOT_FOUND', 'User was not found');
-    }
-    res.json({ profile: result.rows[0] });
-  } catch (error) {
-    if (error.code === '23505') {
-      throw new AppError(409, 'PROFILE_CONFLICT', 'Email, username, or phone is already used');
-    }
-    throw error;
+  const profile = await updateUserProfileById(req.user.id, assignments, values);
+  if (!profile) {
+    throw new AppError(404, 'USER_NOT_FOUND', 'User was not found');
   }
+  res.json({ profile });
 }
 
 export async function updatePassword(req, res) {
@@ -84,32 +73,13 @@ export async function updatePassword(req, res) {
   if (typeof currentRefreshToken !== 'string' || currentRefreshToken.length < 32) {
     throw new AppError(400, 'REFRESH_TOKEN_REQUIRED', 'Current refresh token is required');
   }
-  const newPasswordHash = await hashPassword(newPassword);
-  const result = await withTransaction(async (client) => {
-    const userResult = await client.query(
-      `SELECT password_hash FROM users
-       WHERE id = $1 AND deleted_at IS NULL
-       FOR UPDATE`,
-      [req.user.id]
-    );
-    const user = userResult.rows[0];
-    if (!user || !(await verifyPassword(currentPassword, user.password_hash))) {
-      throw new AppError(400, 'CURRENT_PASSWORD_INVALID', 'Current password is incorrect');
-    }
 
-    await client.query(
-      `UPDATE users
-       SET password_hash = $2, failed_attempts = 0, locked_until = NULL
-       WHERE id = $1`,
-      [req.user.id, newPasswordHash]
-    );
-    await client.query(
-      `UPDATE refresh_tokens
-       SET revoked_at = COALESCE(revoked_at, NOW())
-       WHERE user_id = $1 AND token_hash <> $2`,
-      [req.user.id, hashToken(currentRefreshToken)]
-    );
-    return { changed: true };
+  const newPasswordHash = await hashPassword(newPassword);
+  const result = await changeUserPassword({
+    userId: req.user.id,
+    currentPassword,
+    newPasswordHash,
+    currentRefreshTokenHash: hashToken(currentRefreshToken),
   });
   res.json(result);
 }
@@ -119,52 +89,12 @@ export async function updatePin(req, res) {
   if (!/^\d{4,6}$/.test(newPin)) {
     throw new AppError(400, 'PIN_INVALID', 'PIN must contain 4 to 6 digits');
   }
+
   const newPinHash = await bcrypt.hash(newPin, 12);
-
-  const outcome = await withTransaction(async (client) => {
-    const result = await client.query(
-      `SELECT pin_hash, pin_failed_attempts, pin_locked_until FROM users
-       WHERE id = $1 AND deleted_at IS NULL
-       FOR UPDATE`,
-      [req.user.id]
-    );
-    const user = result.rows[0];
-    if (!user || !user.pin_hash) {
-      return { failure: 'INVALID' };
-    }
-    if (user.pin_locked_until && new Date(user.pin_locked_until) > new Date()) {
-      return { failure: 'LOCKED' };
-    }
-    if (user.pin_locked_until) {
-      await client.query(
-        `UPDATE users
-         SET pin_failed_attempts = 0, pin_locked_until = NULL
-         WHERE id = $1`,
-        [req.user.id]
-      );
-      user.pin_failed_attempts = 0;
-      user.pin_locked_until = null;
-    }
-    if (!(await verifyPassword(currentPin, user.pin_hash))) {
-      const attempts = user.pin_failed_attempts + 1;
-      const lockedUntil =
-        attempts >= 5 ? new Date(Date.now() + 15 * 60 * 1000) : null;
-      await client.query(
-        `UPDATE users
-         SET pin_failed_attempts = $2, pin_locked_until = $3
-         WHERE id = $1`,
-        [req.user.id, attempts, lockedUntil]
-      );
-      return { failure: 'INVALID' };
-    }
-
-    await client.query(
-      `UPDATE users
-       SET pin_hash = $2, pin_failed_attempts = 0, pin_locked_until = NULL
-       WHERE id = $1`,
-      [req.user.id, newPinHash]
-    );
-    return { changed: true };
+  const outcome = await changeUserPin({
+    userId: req.user.id,
+    currentPin,
+    newPinHash,
   });
 
   if (outcome.failure === 'LOCKED') {
@@ -218,27 +148,11 @@ async function uploadApplicationDocuments(userId, files) {
 export async function applyForVolunteer(req, res) {
   const documentPaths = await uploadApplicationDocuments(req.user.id, req.files || {});
   try {
-    const result = await pool.query(
-      `INSERT INTO role_applications
-         (user_id, id_card_path, house_reg_path, portrait_path,
-          education_cert_path, medical_cert_path)
-       SELECT id, $2, $3, $4, $5, $6
-       FROM users
-       WHERE id = $1 AND deleted_at IS NULL AND role = 'USER'
-       RETURNING id, status, created_at`,
-      [
-        req.user.id,
-        documentPaths.id_card_path,
-        documentPaths.house_reg_path,
-        documentPaths.portrait_path,
-        documentPaths.education_cert_path,
-        documentPaths.medical_cert_path,
-      ]
-    );
-    if (!result.rows[0]) {
+    const application = await insertVolunteerApplication(req.user.id, documentPaths);
+    if (!application) {
       throw new AppError(403, 'APPLICATION_NOT_ALLOWED', 'User cannot submit this application');
     }
-    res.status(201).json({ application: result.rows[0] });
+    res.status(201).json({ application });
   } catch (error) {
     await removePrivateFiles(documentBucket, Object.values(documentPaths));
     if (error.code === '23505') {
@@ -249,66 +163,27 @@ export async function applyForVolunteer(req, res) {
 }
 
 export async function getVolunteerApplication(req, res) {
-  const result = await pool.query(
-    `SELECT id, status, reject_reason, created_at, reviewed_at
-     FROM role_applications
-     WHERE user_id = $1
-     ORDER BY created_at DESC
-     LIMIT 1`,
-    [req.user.id]
-  );
-  res.json({ application: result.rows[0] || null });
+  const application = await findLatestVolunteerApplication(req.user.id);
+  res.json({ application });
 }
 
 export async function createFeedback(req, res) {
   const { subject, message } = req.validated.body;
-  const result = await pool.query(
-    `INSERT INTO system_feedbacks (user_id, subject, message)
-     SELECT id, $2, $3 FROM users
-     WHERE id = $1 AND deleted_at IS NULL
-     RETURNING id, subject, status, created_at`,
-    [req.user.id, subject, message]
-  );
-  if (!result.rows[0]) {
+  const feedback = await insertFeedback({
+    userId: req.user.id,
+    subject,
+    message,
+  });
+  if (!feedback) {
     throw new AppError(404, 'USER_NOT_FOUND', 'User was not found');
   }
-  res.status(201).json({ feedback: result.rows[0] });
+  res.status(201).json({ feedback });
 }
 
 export async function deleteAccount(req, res) {
-  const { password } = req.validated.body;
-  await withTransaction(async (client) => {
-    const result = await client.query(
-      `SELECT password_hash FROM users
-       WHERE id = $1 AND deleted_at IS NULL
-       FOR UPDATE`,
-      [req.user.id]
-    );
-    const user = result.rows[0];
-    if (!user || !(await verifyPassword(password, user.password_hash))) {
-      throw new AppError(400, 'PASSWORD_INVALID', 'Password is incorrect');
-    }
-
-    const activeSos = await client.query(
-      `SELECT 1 FROM sos_requests
-       WHERE requester_id = $1 AND status IN ('PENDING', 'INVESTIGATING')
-       LIMIT 1`,
-      [req.user.id]
-    );
-    if (activeSos.rows[0]) {
-      throw new AppError(409, 'ACTIVE_SOS_EXISTS', 'Resolve or cancel active SOS requests first');
-    }
-
-    await client.query(
-      'UPDATE users SET deleted_at = NOW() WHERE id = $1',
-      [req.user.id]
-    );
-    await client.query(
-      `UPDATE refresh_tokens
-       SET revoked_at = COALESCE(revoked_at, NOW())
-       WHERE user_id = $1`,
-      [req.user.id]
-    );
+  await softDeleteUserAccount({
+    userId: req.user.id,
+    password: req.validated.body.password,
   });
   res.json({ deleted: true });
 }
